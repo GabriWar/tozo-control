@@ -45,6 +45,22 @@ def build_set(param_id, payload):
     return bytes(cmd)
 
 
+def parse_frame(raw):
+    """Return payload bytes if the frame structure + checksum are valid.
+
+    Frame: [group, cmd, payload_len, payload..., checksum=sum(payload)&0xFF]
+    """
+    if not raw or len(raw) < 4:
+        return None
+    ln = raw[2]
+    if len(raw) != ln + 4:
+        return None
+    payload = raw[3:3 + ln]
+    if (sum(payload) & 0xFF) != raw[3 + ln]:
+        return None
+    return bytes(payload)
+
+
 def log(msg):
     with open("/tmp/tozo_control.log", "a") as f:
         f.write(msg + "\n")
@@ -240,6 +256,11 @@ class BLEWorker:
             if self._notify_uuid:
                 await self.client.start_notify(self._notify_uuid, self._on_notify)
                 log(f"Subscribed to {self._notify_uuid}")
+                # After a fresh GATT connection the buds push a full-state
+                # dump and settle their internal state for ~1s; reads issued
+                # immediately can return stale bits. Wait for the dust to
+                # settle before the first GETs (verified on NC20).
+                await asyncio.sleep(1.2)
 
             self.connected = True
             log(f"Connected! write={self._write_uuid} notify={self._notify_uuid}")
@@ -280,66 +301,105 @@ class BLEWorker:
         GLib.idle_add(self.app.set_status, "Disconnected")
         GLib.idle_add(self.app.on_disconnected)
 
+    async def _wait_response(self, group, param_id, timeout=2.5):
+        """Wait for the frame belonging to (group, param_id); return its payload.
+
+        The buds spontaneously push full-state dumps (many {0,x} frames) and
+        duplicate notifications, so "last notification received" misattributes
+        responses. Match by command id and validate the checksum instead.
+        A payload of [0xFF] means "unsupported" on this firmware.
+        """
+        loop = asyncio.get_event_loop()
+        deadline = loop.time() + timeout
+        seen = 0
+        while loop.time() < deadline:
+            while seen < len(self._notifs):
+                raw = self._notifs[seen]
+                seen += 1
+                if len(raw) >= 2 and raw[0] == group and raw[1] == param_id:
+                    payload = parse_frame(raw)
+                    if payload is not None:
+                        return payload
+            await asyncio.sleep(0.05)
+        return None
+
     async def _send_get(self, param_id):
+        """GET: return payload bytes (no frame header), or None on timeout."""
         if not self.client or not self.client.is_connected or not self._write_uuid:
             return None
         self._notifs.clear()
         await self.client.write_gatt_char(self._write_uuid, build_get(param_id), response=False)
-        await asyncio.sleep(0.8)
-        return self._notifs[-1] if self._notifs else None
+        return await self._wait_response(0x00, param_id)
 
     async def _send_set(self, param_id, payload):
+        """SET: return ACK payload bytes ([0]=ok, [0xFF]=unsupported), or None."""
         if not self.client or not self.client.is_connected or not self._write_uuid:
             return None
         self._notifs.clear()
         await self.client.write_gatt_char(
             self._write_uuid, build_set(param_id, payload), response=False
         )
-        await asyncio.sleep(0.8)
-        return self._notifs[-1] if self._notifs else None
+        return await self._wait_response(0x10, param_id)
 
     async def read_all(self):
         log("Reading all...")
-        resp = await self._send_get(0x02)
-        if resp and len(resp) >= 5:
-            GLib.idle_add(self.app.update_battery, resp[3], resp[4])
-            log(f"Battery: L={resp[3]}% R={resp[4]}%")
+        batt = await self._send_get(0x02)
+        conn = await self._send_get(0x31)  # conn status [L,R]; may be unsupported
+        if batt and batt != b"\xff":
+            if len(batt) >= 2:
+                left, right = batt[0], batt[1]
+            else:
+                left, right = batt[0], None  # single-bud report
+            # A disconnected bud (e.g. in the case) reports 0 in the battery
+            # payload; conn status 0 = disconnected (3 = connected, other
+            # nonzero = in-box on new-protocol devices). Show it as absent.
+            if conn and len(conn) >= 2 and conn != b"\xff":
+                if conn[0] == 0:
+                    left = None
+                if conn[1] == 0:
+                    right = None
+            GLib.idle_add(self.app.update_battery, left, right)
+            log(f"Battery: L={left} R={right}")
 
         resp = await self._send_get(0x06)
-        if resp and len(resp) >= 4:
-            GLib.idle_add(self.app.update_game_mode, resp[3] == 1)
-            log(f"Game Mode: {'ON' if resp[3] else 'OFF'}")
+        if resp and resp != b"\xff":
+            GLib.idle_add(self.app.update_game_mode, resp[0] == 1)
+            log(f"Game Mode: {'ON' if resp[0] else 'OFF'}")
 
         resp = await self._send_get(0x0B)
-        if resp and len(resp) >= 23:
-            gains = list(resp[3:13])
-            qs = list(resp[13:23])
+        if resp and len(resp) >= 20 and resp != b"\xff":
+            gains = list(resp[0:10])
+            qs = list(resp[10:20])
             GLib.idle_add(self.app.update_eq, gains, qs)
             log(f"EQ gains: {gains}")
 
         GLib.idle_add(self.app.set_status, "Connected")
 
     async def set_game_mode(self, on):
+        # Note: on NC20 the SET is ACKed but only applies (delayed ~2s) when
+        # BOTH buds are out of the case; single-bud it is silently ignored.
+        # The re-read below shows the real state either way.
         log(f"Setting game mode {'ON' if on else 'OFF'}")
         await self._send_set(0x06, [0x01 if on else 0x00])
+        await asyncio.sleep(1.0)
         resp = await self._send_get(0x06)
-        if resp and len(resp) >= 4:
-            GLib.idle_add(self.app.update_game_mode, resp[3] == 1)
+        if resp and resp != b"\xff":
+            GLib.idle_add(self.app.update_game_mode, resp[0] == 1)
 
     async def set_eq(self, gains, qs):
         log(f"Setting EQ: {gains}")
         await self._send_set(0x0B, gains + qs)
         resp = await self._send_get(0x0B)
-        if resp and len(resp) >= 23:
-            GLib.idle_add(self.app.update_eq, list(resp[3:13]), list(resp[13:23]))
+        if resp and len(resp) >= 20 and resp != b"\xff":
+            GLib.idle_add(self.app.update_eq, list(resp[0:10]), list(resp[10:20]))
 
     async def reset_eq(self):
         log("Resetting EQ")
         await self._send_set(0x0C, [0x00])
         await asyncio.sleep(0.5)
         resp = await self._send_get(0x0B)
-        if resp and len(resp) >= 23:
-            GLib.idle_add(self.app.update_eq, list(resp[3:13]), list(resp[13:23]))
+        if resp and len(resp) >= 20 and resp != b"\xff":
+            GLib.idle_add(self.app.update_eq, list(resp[0:10]), list(resp[10:20]))
 
 
 class TozoApp(Adw.Application):
@@ -737,10 +797,11 @@ class TozoApp(Adw.Application):
     # ---- Data updates ----
 
     def update_battery(self, left, right):
-        self.batt_left_row.set_subtitle(f"{left}%")
-        self.batt_right_row.set_subtitle(f"{right}%")
-        self.batt_left_bar.set_value(left)
-        self.batt_right_bar.set_value(right)
+        # None = bud absent/single report: show "--" instead of a fake 0%.
+        self.batt_left_row.set_subtitle(f"{left}%" if left is not None else "--")
+        self.batt_right_row.set_subtitle(f"{right}%" if right is not None else "--")
+        self.batt_left_bar.set_value(left or 0)
+        self.batt_right_bar.set_value(right or 0)
 
     def update_game_mode(self, on):
         self._game_mode_updating = True
